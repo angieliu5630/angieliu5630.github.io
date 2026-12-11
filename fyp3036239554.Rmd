@@ -1,0 +1,1176 @@
+---
+title: "The University of Hong Kong"
+subtitle: "ACCT3112 Group project - Corporate Innovation and Stock Returns"
+author: "Wong Tsz Ying 3036081127, Fung Lok Yi 3036239372, Liu Ching Tung Angie 3036239554"
+date: "2026-11-24"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(DBI)
+library(RPostgres)
+library(dplyr)
+library(dbplyr)
+library(lubridate)
+library(tidyr)
+library(ggplot2)
+library(fixest)
+library(knitr)
+library(modelsummary)
+library(broom)
+dir.create("output", showWarnings = FALSE)
+theme_set(theme_minimal(base_size = 12))
+fix_gvkey <- function(x) sprintf("%06d", as.integer(x))
+```
+
+#Getting data
+
+```{r}
+
+wrds <- dbConnect(
+  Postgres(),
+  host = 'wrds-pgdata.wharton.upenn.edu',
+  port = 9737,
+  sslmode = 'require',
+  dbname = 'wrds',
+  user = 'yingwwtsz',
+  password ='Crystal0414!'
+  )
+
+```
+
+
+#Compustat
+
+```{r}
+comp_all <- wrds %>%
+  tbl(in_schema("comp", "funda")) %>%
+  filter(
+    fyear >= 2010L,
+    fyear <= 2020L,
+    indfmt == "INDL",
+    datafmt == "STD",
+    consol == "C",
+    popsrc == "D"
+  ) %>%
+  select(
+    gvkey, iid, tic, conm, datadate, fyear, cusip, sich, naicsh,
+    at, xrd, sale, oiadp, ceq, ppent, capx, dltt, dlc, che, ib, csho, prcc_f, emp
+  ) %>%
+  collect()
+
+saveRDS(comp_all, "compustat_central_2010_2020.rds")
+```
+
+#CRSP CCM
+
+```{r}
+ccm_all <- wrds %>%
+  tbl(in_schema("crsp", "ccmxpf_lnkhist")) %>%
+  filter(
+    linktype %in% c("LU", "LC"),
+    linkprim %in% c("P", "C")
+  ) %>%
+  select(gvkey, lpermno, lpermco, linktype, linkprim, linkdt, linkenddt) %>%
+  collect()
+
+saveRDS(ccm_all, "ccm_link_central.rds")
+```
+
+```{r}
+crsp_msf_all <- wrds %>%
+  tbl(in_schema("crsp", "msf")) %>%
+  filter(
+    date >= as.Date("2011-01-01"),
+    date <= as.Date("2021-12-31")
+  ) %>%
+  select(permno, permco, date, ret, prc, shrout) %>%
+  collect()
+
+saveRDS(crsp_msf_all, "crsp_msf_central_2011_2021.rds")
+```
+
+```{r}
+crsp_names_all <- wrds %>%
+  tbl(in_schema("crsp", "msenames")) %>%
+  filter(
+    shrcd %in% c(10L, 11L),
+    exchcd %in% c(1L, 2L, 3L)
+  ) %>%
+  select(permno, namedt, nameendt, shrcd, exchcd, siccd) %>%
+  collect()
+
+ff_factors_all <- wrds %>%
+  tbl(in_schema("ff", "factors_monthly")) %>%
+  filter(
+    date >= as.Date("2011-01-01"),
+    date <= as.Date("2021-12-31")
+  ) %>%
+  select(date, mktrf, smb, hml, rf, umd) %>%
+  collect()
+
+saveRDS(crsp_names_all, "crsp_names_central.rds")
+saveRDS(ff_factors_all, "ff_factors_monthly_central.rds")
+```
+
+#Pat
+
+```{r}
+pat_firm_year_all <- wrds %>%
+  tbl(in_schema("contrib_patent_firm_link", "firm_year_panel")) %>%
+  filter(
+    !is.na(gvkey),
+    year >= 2010L,
+    year <= 2019L
+  ) %>%
+  select(
+    any_of(c(
+      "gvkey", "year",
+      "n_patents_flow", "n_patents_stock",
+      "num_cite_forward", "frac_cite_forward", "num_cite_3y", "num_cite_5y",
+      "originality_cpc", "generality_cpc",
+      "obsolescence_hrz_5"
+    ))
+  ) %>%
+  collect()
+
+saveRDS(pat_firm_year_all, "patents_firm_year_central_2010_2019.rds")
+
+dbDisconnect(wrds)
+```
+
+
+
+#Clean data
+
+##Clean Compustat
+
+```{r}
+comp_raw <- readRDS("compustat_central_2010_2020.rds")
+
+comp_1 <- comp_raw %>%
+  mutate(
+    gvkey = fix_gvkey(gvkey),
+    datadate = as.Date(datadate),
+    fyear = as.integer(fyear),
+    cal_year = year(datadate),
+    across(
+      c(at, xrd, sale, oiadp, ceq, ppent, capx, dltt, dlc, che, ib, csho, prcc_f, emp),
+      ~ suppressWarnings(as.numeric(.))
+    )
+  )
+
+comp_2 <- comp_1 %>%
+  filter(
+    !is.na(gvkey),
+    !is.na(datadate),
+    !is.na(fyear),
+    !is.na(at),
+    at > 0
+  )
+
+comp_3 <- comp_2 %>%
+  arrange(gvkey, fyear, datadate) %>%
+  group_by(gvkey, fyear) %>%
+  slice_tail(n = 1) %>%
+  ungroup()
+
+comp_clean <- comp_3 %>%
+  mutate(
+    rd_zero = ifelse(is.na(xrd), 0, xrd),
+    rd_intensity = ifelse(at > 0, rd_zero / at, NA_real_),
+    sic = as.integer(sich),
+    sic2 = sic %/% 100L,
+    sic3 = sic %/% 10L
+  )
+
+```
+
+#Clean CCM crsp
+
+```{r}
+ccm_clean <- readRDS("ccm_link_central.rds") %>%
+  mutate(
+    gvkey = fix_gvkey(gvkey),
+    linkdt = as.Date(linkdt),
+    linkenddt = coalesce(as.Date(linkenddt), as.Date("2099-12-31"))
+  ) %>%
+  filter(
+    !is.na(gvkey),
+    !is.na(lpermno),
+    linkdt <= linkenddt
+  )
+
+msf_clean <- readRDS("crsp_msf_central_2011_2021.rds") %>%
+  mutate(
+    date = as.Date(date),
+    ret = suppressWarnings(as.numeric(ret)),
+    prc = suppressWarnings(as.numeric(prc)),
+    shrout = suppressWarnings(as.numeric(shrout)),
+    me = (abs(prc) * shrout) / 1000
+  ) %>%
+  filter(
+    !is.na(permno),
+    !is.na(date)
+  ) %>%
+  arrange(permno, date) %>%
+  group_by(permno, date) %>%
+  slice_tail(n = 1) %>%
+  ungroup()
+
+```
+
+```{r}
+names_clean <- readRDS("crsp_names_central.rds") %>%
+  mutate(
+    namedt = as.Date(namedt),
+    nameendt = coalesce(as.Date(nameendt), as.Date("2099-12-31")),
+    shrcd = as.integer(shrcd),
+    exchcd = as.integer(exchcd),
+    siccd = as.integer(siccd)
+  ) %>%
+  filter(
+    shrcd %in% c(10L, 11L),
+    exchcd %in% c(1L, 2L, 3L),
+    namedt <= nameendt
+  )
+
+ff_clean <- readRDS("ff_factors_monthly_central.rds") %>%
+  mutate(
+    date = as.Date(date),
+    ym = format(date, "%Y-%m")
+  )
+
+
+```
+
+
+#clean patents
+
+```{r}
+pat_1 <- readRDS("patents_firm_year_central_2010_2019.rds")
+
+pat_2 <- pat_1 %>%
+  mutate(
+    gvkey = fix_gvkey(gvkey),
+    year = as.integer(year),
+    across(
+      -c(gvkey, year),
+      ~ suppressWarnings(as.numeric(.))
+    )
+  ) %>%
+  filter(
+    !is.na(gvkey),
+    gvkey != "",
+    !is.na(year)
+  )
+
+pat_3 <- pat_2 %>%
+  arrange(gvkey, year, desc(n_patents_flow)) %>%
+  group_by(gvkey, year) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+pat_clean <- pat_3 %>%
+  mutate(
+    flow_zero = ifelse(is.na(n_patents_flow), 0, n_patents_flow),
+    stock_zero = ifelse(is.na(n_patents_stock), 0, n_patents_stock),
+    cite_fwd_zero = ifelse(is.na(num_cite_forward), 0, num_cite_forward),
+    cite_3y_zero = ifelse(is.na(num_cite_3y), 0, num_cite_3y),
+    cite_5y_zero = ifelse(is.na(num_cite_5y), 0, num_cite_5y),
+    cite_per_pat = ifelse(flow_zero > 0, cite_3y_zero / flow_zero, 0),
+    cite_3y_per_pat = ifelse(flow_zero > 0, cite_3y_zero / flow_zero, 0),
+    cite_5y_per_pat = ifelse(flow_zero > 0, cite_5y_zero / flow_zero, 0),
+    cite_pp = ifelse(n_patents_flow > 0, num_cite_forward / n_patents_flow, NA_real_),
+    cite3_pp = ifelse(n_patents_flow > 0, num_cite_3y / n_patents_flow, NA_real_)
+  )
+
+```
+
+
+#merging
+
+#build centralized monthly panel (central_monthly)
+
+```{r}
+
+tech_sic3_central <- c(
+  283L,
+  357L,
+  366L, 367L,
+  382L, 384L,
+  481L, 482L, 483L, 484L, 489L,
+  737L, 738L, 739L
+)
+
+crsp_ccm_clean <- msf_clean %>%
+  inner_join(names_clean, by = "permno", relationship = "many-to-many") %>%
+  filter(date >= namedt, date <= nameendt) %>%
+  select(permno, permco, date, ret, prc, shrout, me, shrcd, exchcd, siccd) %>%
+  inner_join(ccm_clean, by = c("permno" = "lpermno"), relationship = "many-to-many") %>%
+  filter(date >= linkdt, date <= linkenddt) %>%
+  mutate(
+    prim_rank = case_when(linkprim == "P" ~ 1L, linkprim == "C" ~ 2L, TRUE ~ 9L),
+    type_rank = case_when(linktype == "LC" ~ 1L, linktype == "LU" ~ 2L, TRUE ~ 9L),
+    cal_year = year(date),
+    cal_month = month(date),
+    ym = format(date, "%Y-%m"),
+    pat_year = cal_year - 1L
+  ) %>%
+  arrange(permno, date, prim_rank, type_rank, gvkey) %>%
+  group_by(permno, date) %>%
+  slice_head(n = 1) %>%
+  ungroup() %>%
+  left_join(ff_clean, by = "ym") %>%
+  mutate(
+    rf = ifelse(is.na(rf), 0, rf),
+    excess_ret = ret - rf
+  )
+
+central_monthly <- crsp_ccm_clean %>%
+  left_join(comp_clean, by = c("gvkey" = "gvkey", "pat_year" = "fyear")) %>%
+  left_join(pat_clean, by = c("gvkey" = "gvkey", "pat_year" = "year")) %>%
+  mutate(
+    pat_flow_0 = ifelse(is.na(flow_zero), 0, flow_zero),
+    pat_stock_0 = ifelse(is.na(stock_zero), 0, stock_zero),
+    cite_fwd_0 = ifelse(is.na(cite_fwd_zero), 0, cite_fwd_zero),
+    cite_3y_0 = ifelse(is.na(cite_3y_zero), 0, cite_3y_zero),
+    cite_5y_0 = ifelse(is.na(cite_5y_zero), 0, cite_5y_zero),
+    sic = coalesce(as.integer(sich), as.integer(siccd)),
+    sic3 = ifelse(!is.na(sic), sic %/% 10L, NA_integer_),
+    high_tech = ifelse(!is.na(sic3) & sic3 %in% tech_sic3_central, 1L, 0L),
+    sector_group = ifelse(high_tech == 1L, "High-Tech", "Traditional"),
+    log_me = ifelse(!is.na(me) & me > 0, log(me), NA_real_),
+    log_pat_flow = log(pat_flow_0 + 1),
+    log_pat_stock = log(pat_stock_0 + 1),
+    log_cite_3y = log(cite_3y_0 + 1),
+    log_cite_fwd = log(cite_fwd_0 + 1),
+    log_cite_5y = log(cite_5y_0 + 1)
+  )
+
+saveRDS(central_monthly, "central_monthly.rds")
+
+```
+
+#centralized annual panel (central_annual)
+
+```{r}
+central_annual <- comp_clean %>%
+  left_join(pat_clean, by = c("gvkey" = "gvkey", "fyear" = "year")) %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    next_fyear = lead(fyear),
+    next_gap = next_fyear - fyear,
+    roa = oiadp / at,
+    roa_lead1 = ifelse(next_fyear == fyear + 1L, lead(oiadp) / lead(at), NA_real_),
+    roa_f1 = ifelse(next_gap == 1, lead(oiadp) / lead(at), NA_real_),
+    sales_growth_lead1 = ifelse(next_fyear == fyear + 1L & sale > 0, (lead(sale) - sale) / sale, NA_real_),
+    sg_f1 = ifelse(next_gap == 1 & sale > 0, lead(sale) / sale - 1, NA_real_)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    pat_flow_0 = ifelse(is.na(flow_zero), 0, flow_zero),
+    pat_stock_0 = ifelse(is.na(stock_zero), 0, stock_zero),
+    cite_fwd_0 = ifelse(is.na(cite_fwd_zero), 0, cite_fwd_zero),
+    cite_3y_0 = ifelse(is.na(cite_3y_zero), 0, cite_3y_zero),
+    cite_5y_0 = ifelse(is.na(cite_5y_zero), 0, cite_5y_zero),
+    log_pat_flow = log(pat_flow_0 + 1),
+    log_pat_stock = log(pat_stock_0 + 1),
+    log_cite_3y = log(cite_3y_0 + 1),
+    log_cite_fwd = log(cite_fwd_0 + 1),
+    log_cite_5y = log(cite_5y_0 + 1),
+    high_tech = ifelse(!is.na(sic3) & sic3 %in% tech_sic3_central, 1L, 0L),
+    sector_group = ifelse(high_tech == 1L, "High-Tech", "Traditional"),
+    n_pat = coalesce(n_patents_flow, 0),
+    has_pat = as.integer(n_pat > 0),
+    log_at = log(at),
+    lev = (coalesce(dltt, 0) + coalesce(dlc, 0)) / at,
+    mb = (at - ceq + prcc_f * csho) / at
+  )
+
+
+saveRDS(central_annual, "central_annual.rds")
+
+
+```
+
+
+
+1. Innovation Mispricing & Quality vs. Quantity
+
+#prep
+```{r}
+analysis_df <- central_monthly %>%
+  filter(
+    pat_year >= 2011L,
+    pat_year <= 2019L,
+    !is.na(ret),
+    !is.na(me),
+    me > 0,
+    !is.na(at)
+  )
+
+```
+
+```{r}
+
+return_01 <- quantile(analysis_df$ret, probs = 0.01, na.rm = TRUE)
+return_99 <- quantile(analysis_df$ret, probs = 0.99, na.rm = TRUE)
+
+h1 <- analysis_df %>%
+  arrange(permno, date.x) %>%
+  group_by(permno) %>%
+  mutate(
+    next_date = lead(date.x),
+    days_gap = as.numeric(next_date - date.x),
+    ret_next_raw = ifelse(!is.na(next_date) & days_gap >= 25 & days_gap <= 35, lead(ret), NA_real_),
+    rd_int = ifelse(!is.na(rd_intensity), rd_intensity, 0),
+    ym = paste(year(date.x), sprintf("%02d", month(date.x)), sep = "-")
+  ) %>%
+  ungroup() %>%
+  filter(
+    !is.na(ret_next_raw),
+    !is.na(log_me),
+    !is.na(log_pat_flow),
+    !is.na(log_cite_3y)
+  )
+
+rd_q01 <- quantile(h1$rd_int, probs = 0.01, na.rm = TRUE)
+rd_q99 <- quantile(h1$rd_int, probs = 0.99, na.rm = TRUE)
+
+h1 <- h1 %>%
+  mutate(
+    ret_next = pmin(pmax(ret_next_raw, return_01), return_99),
+    rd_int_w = pmin(pmax(rd_int, rd_q01), rd_q99)
+  )
+
+```
+
+Hypotheses to test:
+#H1a
+
+```{r h1a-quintile-table, echo=FALSE, message=FALSE, warning=FALSE}
+
+portfolio_h1a <- h1 %>%
+  group_by(date.x) %>%
+  mutate(q_flow = ntile(log_pat_flow, 5)) %>%
+  group_by(date.x, q_flow) %>%
+  summarise(mean_ret = mean(ret_next, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = q_flow, values_from = mean_ret, names_prefix = "Q") %>%
+  mutate(spread_5_1 = Q5 - Q1)
+
+# Table1
+quintile_summary <- data.frame(
+  Quintile = c(
+    "Q1 (Lowest Patent Flow)",
+    "Q2",
+    "Q3",
+    "Q4",
+    "Q5 (Highest Patent Flow)",
+    "Spread (Q5 - Q1)"
+    ),
+  `Mean Next-Month Return` = c(
+    mean(portfolio_h1a$Q1,
+         na.rm = TRUE),
+    mean(portfolio_h1a$Q2,
+         na.rm = TRUE),
+    mean(portfolio_h1a$Q3,
+         na.rm = TRUE),
+    mean(portfolio_h1a$Q4,
+         na.rm = TRUE),
+    mean(portfolio_h1a$Q5,
+         na.rm = TRUE),
+    mean(portfolio_h1a$spread_5_1, na.rm = TRUE)
+    ),
+  check.names = FALSE
+  )
+
+knitr::kable(
+  quintile_summary,
+  digits = 5,
+  caption = "Monthly Quintile Average Next-Month Returns (Patent Flow)"
+)
+
+```
+
+```{r h1a-t-test, echo=FALSE, message=FALSE, warning=FALSE}
+# Table2 
+spread_test <- t.test(portfolio_h1a$spread_5_1)
+
+ttest_summary <- data.frame(
+  `Mean Spread` = as.numeric(spread_test$estimate),
+  `t-statistic` = as.numeric(spread_test$statistic),
+  `df`          = as.integer(spread_test$parameter),
+  `p-value`     = as.numeric(spread_test$p.value),
+  `95% CI Low`  = as.numeric(spread_test$conf.int[1]),
+  `95% CI High` = as.numeric(spread_test$conf.int[2]),
+  check.names = FALSE
+)
+
+knitr::kable(
+  ttest_summary,
+  digits = 5,
+  caption = "One-Sample t-Test for Long-Short Spread (Q5 - Q1)"
+)
+```
+
+#graph for 1a
+
+```{r}
+h1_plot_df <- h1 %>%
+  mutate(
+    pos_flow = ifelse(pat_flow_0 > 0, pat_flow_0, NA_real_),
+    pos_tercile = ntile(pos_flow, 3),
+    pat_group = case_when(
+      pat_flow_0 == 0 ~ "0 Patents",
+      pos_tercile == 1 ~ "Low (>0)",
+      pos_tercile == 2 ~ "Mid (>0)",
+      pos_tercile == 3 ~ "High (>0)"
+    ),
+    pat_group = factor(pat_group, levels = c("0 Patents", "Low (>0)", "Mid (>0)", "High (>0)"))
+  )
+
+h1a_summary <- h1_plot_df %>%
+  group_by(pat_group) %>%
+  summarise(
+    mean_ret = mean(ret_next, na.rm = TRUE) * 100,
+    se_ret = (sd(ret_next, na.rm = TRUE) / sqrt(n())) * 100,
+    .groups = "drop"
+  )
+
+ggplot(h1a_summary, aes(x = pat_group, y = mean_ret, fill = pat_group)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_errorbar(
+    aes(ymin = mean_ret - 1.96 * se_ret, ymax = mean_ret + 1.96 * se_ret),
+    width = 0.18
+  ) +
+  labs(
+    title = "H1a: Next-Month Stock Returns by Patent Flow Group",
+    subtitle = "Mean return (%) with 95% confidence intervals",
+    x = "Patent Flow Group (t-1)",
+    y = "Mean Next-Month Return (%)"
+  ) +
+  theme_minimal(base_size = 12)
+
+```
+
+#1a regression
+
+```{r}
+m_h1a_flow  <- lm(ret_next ~ log_pat_flow + log_me + rd_int_w + factor(ym), data = h1)
+m_h1a_stock <- lm(ret_next ~ log_pat_stock + log_me + rd_int_w + factor(ym), data = h1)
+
+get_coef <- function(model, n = 4) {
+  coef <- round(summary(model)$coefficients[1:n, , drop = FALSE], 6)
+  data.frame(
+    Variable   = rownames(coef),
+    Estimate   = coef[, 1],
+    Std.Error  = coef[, 2],
+    t.value    = coef[, 3],
+    p.value    = coef[, 4],
+    row.names  = NULL
+  )
+}
+
+
+kable(get_coef(m_h1a_flow),
+      digits = 6,
+      caption = "H1a – Patent Flow",
+      align = c("l", "r", "r", "r", "r"))
+
+kable(get_coef(m_h1a_stock),
+      digits = 6,
+      caption = "H1a Alt – Patent Stock",
+      align = c("l", "r", "r", "r", "r"))
+
+
+```
+
+#H1b
+
+#1b regression
+
+```{r}
+
+m_h1b_3y    <- lm(ret_next ~ log_pat_flow + log_cite_3y + log_me + rd_int_w + factor(ym), data = h1)
+m_h1b_fwd   <- lm(ret_next ~ log_pat_flow + log_cite_fwd + log_me + rd_int_w + factor(ym), data = h1)
+
+kable(get_coef(m_h1b_3y, n = 5),
+      digits = 6,
+      caption = "H1b – Horse Race (Flow + 3-Year Citations)",
+      align = c("l", "r", "r", "r", "r"))
+
+
+kable(get_coef(m_h1b_fwd, n = 5),
+      digits = 6,
+      caption = "H1b – Robustness (Flow + Forward Citations)",
+      align = c("l", "r", "r", "r", "r"))
+```
+
+
+#graph for 1b
+
+
+```{r}
+pat_only_df <- h1 %>%
+  filter(pat_flow_0 > 0) %>%
+  group_by(date.x) %>%
+  mutate(
+    qty_med = median(pat_flow_0, na.rm = TRUE),
+    qual_med = median(cite_per_pat, na.rm = TRUE),
+    qty_group = ifelse(pat_flow_0 >= qty_med, "High Quantity", "Low Quantity"),
+    qual_group = ifelse(cite_per_pat >= qual_med, "High Quality", "Low Quality")
+  ) %>%
+  ungroup()
+
+h1b_summary <- pat_only_df %>%
+  group_by(qty_group, qual_group) %>%
+  summarise(
+    mean_ret = mean(ret_next, na.rm = TRUE) * 100,
+    se_ret = (sd(ret_next, na.rm = TRUE) / sqrt(n())) * 100,
+    .groups = "drop"
+  )
+
+ggplot(h1b_summary, aes(x = qty_group, y = mean_ret, fill = qual_group)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_errorbar(
+    aes(ymin = mean_ret - 1.96 * se_ret, ymax = mean_ret + 1.96 * se_ret),
+    position = position_dodge(width = 0.7),
+    width = 0.18
+  ) +
+  labs(
+    title = "H1b: Future Returns by Patent Quantity vs. Citation Quality",
+    subtitle = "Patenting firms split by monthly median patent flow and citations per patent",
+    x = "Patent Quantity",
+    y = "Mean Next-Month Return (%)",
+    fill = "Citation Quality"
+  ) +
+  theme_minimal(base_size = 12)
+
+
+```
+
+
+2.High-Tech vs. Traditional Sectors
+
+#prep
+
+```{r}
+fwd_car_2 <- central_monthly %>%
+  arrange(permno, date.x) %>%
+  group_by(permno) %>%
+  mutate(
+    fwd12_excess = {
+      out <- rep(NA_real_, n())
+      for (i in seq_len(n())) {
+        start_ym <- as.Date(paste0(year(date.x[i]) + 1, "-07-01"))
+        end_ym   <- as.Date(paste0(year(date.x[i]) + 2, "-06-30"))
+        window <- which(date.x >= start_ym & date.x <= end_ym)
+        if (length(window) >= 10) {
+          out[i] <- prod(1 + excess_ret[window]) - 1
+        }
+      }
+      out
+    }
+  ) %>%
+  ungroup()
+
+panel_2 <- fwd_car_2 %>%
+  filter(month(date.x) == 6) %>%
+  mutate(
+    fyear = year(date.x),
+    fwd_car = fwd12_excess,
+    sector_group = factor(sector_group, levels = c("Traditional", "High-Tech"))
+  )
+
+panel_2 %>%
+  filter(!is.na(fwd_car), !is.na(sic3)) %>%
+  count(sector_group) %>%
+  knitr::kable(caption = "Firm-year observations by sector group")
+
+
+```
+
+
+#Winsorize variables and build final analysis sample
+
+```{r}
+winsorize <- function(x, probs = c(0.01, 0.99)) {
+  qs <- quantile(x, probs = probs, na.rm = TRUE)
+  pmin(pmax(x, qs[1]), qs[2])
+}
+
+analysis_df_2 <- panel_2 %>%
+  filter(
+    fyear >= 2011L, fyear <= 2019L,
+    !is.na(fwd_car), !is.na(me), me > 0,
+    !is.na(at), !is.na(sic3),
+    !is.na(ret)
+  ) %>%
+  mutate(
+    fwd_car_w = winsorize(fwd_car),
+    log_me_w  = winsorize(log(me)),
+    rd_int_w  = winsorize(coalesce(rd_intensity, 0)),
+    cite_pp_3y = ifelse(pat_flow_0 > 0, cite_3y_0 / pat_flow_0, 0),
+    log_cite_pp_3y = log1p(cite_pp_3y)
+  )
+```
+
+#table: Descriptive summary by sector group
+```{r}
+analysis_df_2 %>%
+  group_by(sector_group) %>%
+  summarise(
+    n = n(),
+    mean_fwd_car = mean(fwd_car_w, na.rm = TRUE),
+    median_patents = median(pat_flow_0, na.rm = TRUE),
+    mean_cite_3y = mean(cite_3y_0, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  knitr::kable(caption = "Summary by sector group")
+```
+
+#H2 main regression — does patent quality predict future
+```{r}
+m_pooled <- lm(
+  fwd_car_w ~ log_cite_3y * sector_group + log_pat_flow + log_me_w + rd_int_w + factor(fyear),
+  data = analysis_df_2
+)
+
+m_tech <- lm(
+  fwd_car_w ~ log_cite_3y + log_pat_flow + log_me_w + rd_int_w + factor(fyear),
+  data = filter(analysis_df_2, sector_group == "High-Tech")
+)
+
+m_trad <- lm(
+  fwd_car_w ~ log_cite_3y + log_pat_flow + log_me_w + rd_int_w + factor(fyear),
+  data = filter(analysis_df_2, sector_group == "Traditional")
+)
+
+modelsummary(
+  list("Pooled (interaction)" = m_pooled,
+       "High-Tech" = m_tech,
+       "Traditional" = m_trad),
+  stars = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  gof_omit = "IC|Log|F|RMSE|factor\\(fyear\\)",
+  title = "H2 Patent quality and future abnormal returns by sector",
+  output = "kableExtra"
+)
+
+```
+
+#graph- Coefficient plot — visual comparison of patent quality
+```{r}
+coef_df <- bind_rows(
+  tidy(m_tech) %>% mutate(group = "High-Tech"),
+  tidy(m_trad) %>% mutate(group = "Traditional")
+) %>%
+  filter(term == "log_cite_3y")
+
+ggplot(coef_df, aes(x = group, y = estimate, color = group)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_errorbar(
+    aes(ymin = estimate - 1.96 * std.error,
+        ymax = estimate + 1.96 * std.error),
+    width = 0.12,
+    linewidth = 0.9
+  ) +
+  geom_point(size = 3.5) +
+  labs(
+    title = "Patent quality coefficient by sector",
+    subtitle = "Point estimate and 95% CI on log(1 + 3-year citations)",
+    y = "Coefficient on log_cite_3y",
+    x = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+#Robustness check — using 5-year citations instead of 3-year
+```{r}
+m_tech_5y <- lm(
+  fwd_car_w ~ log_cite_5y + log_pat_flow + log_me_w + rd_int_w + factor(fyear),
+  data = filter(analysis_df_2, sector_group == "High-Tech")
+)
+
+m_trad_5y <- lm(
+  fwd_car_w ~ log_cite_5y + log_pat_flow + log_me_w + rd_int_w + factor(fyear),
+  data = filter(analysis_df_2, sector_group == "Traditional")
+)
+
+m_pat_tech <- lm(
+  fwd_car_w ~ log_cite_pp_3y + log_pat_flow + log_me_w + rd_int_w + factor(fyear),
+  data = filter(analysis_df_2, sector_group == "High-Tech", pat_flow_0 > 0)
+)
+
+m_pat_trad <- lm(
+  fwd_car_w ~ log_cite_pp_3y + log_pat_flow + log_me_w + rd_int_w + factor(fyear),
+  data = filter(analysis_df_2, sector_group == "Traditional", pat_flow_0 > 0)
+)
+
+modelsummary(
+  list("High-Tech (5y)" = m_tech_5y,
+       "Traditional (5y)" = m_trad_5y,
+       "High-Tech (Pat>0, Cites/Pat)" = m_pat_tech,
+       "Traditional (Pat>0, Cites/Pat)" = m_pat_trad),
+  stars = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  gof_omit = "IC|Log|F|RMSE|factor\\(fyear\\)",
+  title = "H2 Robustness 5-Year Citations and Citations per Patent by Sector",
+  output = "kableExtra"
+)
+
+```
+
+
+3.
+
+#prep data
+
+```{r}
+panel_3 <- central_annual %>%
+  filter(fyear >= 2011L, fyear <= 2019L, !is.na(sic2), !(sic2 %in% 60:69), sic2 != 49) %>%
+  group_by(fyear) %>%
+  mutate(rel_cite = cite_pp / mean(cite_pp, na.rm = TRUE)) %>%
+  ungroup()
+
+winsor <- function(x, p = 0.01) {
+  q <- quantile(x, c(p, 1 - p), na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+panel_3 <- panel_3 %>%
+  mutate(across(c(roa, roa_f1, sg_f1, rd_intensity, lev, mb), winsor))
+
+
+pat_sample <- panel_3 %>%
+  filter(has_pat == 1L, !is.na(rel_cite)) %>%
+  mutate(z_count = as.numeric(scale(log1p(n_pat))),
+         z_q     = as.numeric(scale(log1p(rel_cite))),
+         z_sum   = z_count + z_q,
+         z_dif   = z_q - z_count)
+
+
+```
+
+
+## Table 1. Summary statistics
+
+```{r table1}
+vars <- c("roa_f1", "sg_f1", "n_pat", "cite_pp", "rel_cite",
+          "roa", "log_at", "rd_intensity", "lev", "mb")
+
+table1 <- pat_sample %>%
+  select(all_of(vars)) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "x") %>%
+  group_by(Variable) %>%
+  summarise(N = sum(!is.na(x)), Mean = mean(x, na.rm = TRUE), SD = sd(x, na.rm = TRUE),
+            P25 = quantile(x, .25, na.rm = TRUE), Median = median(x, na.rm = TRUE),
+            P75 = quantile(x, .75, na.rm = TRUE), .groups = "drop") %>%
+  arrange(match(Variable, vars))
+
+kable(table1, digits = 3, caption = "Table 1. Summary statistics (patenting firm-years, 2011-2019)")
+write.csv(table1, "output/table1_summary.csv", row.names = FALSE)
+```
+
+
+
+## Table 2. Does quality or quantity predict future performance
+
+```{r models}
+ctrl <- "roa + log_at + rd_intensity + lev + mb"
+
+run <- function(y, x) {
+  feols(as.formula(paste(y, "~", x, "+", ctrl, "| sic2 + fyear")),
+        data = pat_sample, cluster = ~gvkey)
+}
+
+r1 <- run("roa_f1", "z_count")
+r2 <- run("roa_f1", "z_q")
+r3 <- run("roa_f1", "z_count + z_q")
+
+s1 <- run("sg_f1", "z_count")
+s2 <- run("sg_f1", "z_q")
+s3 <- run("sg_f1", "z_count + z_q")
+
+mods <- list(
+  "ROA: count"     = r1,
+  "ROA: quality"   = r2,
+  "ROA: both"      = r3,
+  "Sales: count"   = s1,
+  "Sales: quality" = s2,
+  "Sales: both"    = s3
+)
+
+add_stars <- function(p) {
+  ifelse(is.na(p), "",
+  ifelse(p < 0.01, "***",
+  ifelse(p < 0.05, "**",
+  ifelse(p < 0.10, "*", ""))))
+}
+
+fmt_est <- function(m, term) {
+  ct <- fixest::coeftable(m)
+  if (!term %in% rownames(ct)) return("")
+  est <- ct[term, "Estimate"]
+  se  <- ct[term, "Std. Error"]
+  p   <- ct[term, "Pr(>|t|)"]
+  sprintf("%.3f%s (%.3f)", est, add_stars(p), se)
+}
+
+get_fit <- function(m, stat) {
+  fs <- fixest::fitstat(m, stat)[[1]]
+  if (stat == "n") format(as.integer(fs), big.mark = ",") else sprintf("%.3f", as.numeric(fs))
+}
+
+tab2_kable <- data.frame(
+  Variable = c(
+    "Patent quantity (z)",
+    "Patent quality (z)",
+    "Industry (SIC2) FE",
+    "Fiscal Year FE",
+    "Firm Clustered SE",
+    "Observations",
+    "R2",
+    "Within R2"
+  ),
+  `ROA: count` = c(
+    fmt_est(r1, "z_count"), fmt_est(r1, "z_q"),
+    "Yes", "Yes", "Yes",
+    get_fit(r1, "n"), get_fit(r1, "r2"), get_fit(r1, "wr2")
+  ),
+  `ROA: quality` = c(
+    fmt_est(r2, "z_count"), fmt_est(r2, "z_q"),
+    "Yes", "Yes", "Yes",
+    get_fit(r2, "n"), get_fit(r2, "r2"), get_fit(r2, "wr2")
+  ),
+  `ROA: both` = c(
+    fmt_est(r3, "z_count"), fmt_est(r3, "z_q"),
+    "Yes", "Yes", "Yes",
+    get_fit(r3, "n"), get_fit(r3, "r2"), get_fit(r3, "wr2")
+  ),
+  `Sales: count` = c(
+    fmt_est(s1, "z_count"), fmt_est(s1, "z_q"),
+    "Yes", "Yes", "Yes",
+    get_fit(s1, "n"), get_fit(s1, "r2"), get_fit(s1, "wr2")
+  ),
+  `Sales: quality` = c(
+    fmt_est(s2, "z_count"), fmt_est(s2, "z_q"),
+    "Yes", "Yes", "Yes",
+    get_fit(s2, "n"), get_fit(s2, "r2"), get_fit(s2, "wr2")
+  ),
+  `Sales: both` = c(
+    fmt_est(s3, "z_count"), fmt_est(s3, "z_q"),
+    "Yes", "Yes", "Yes",
+    get_fit(s3, "n"), get_fit(s3, "r2"), get_fit(s3, "wr2")
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(
+  tab2_kable,
+  align = c("l", rep("c", 6)),
+  caption = "Table 2. Future ROA and Sales Growth (t+1)"
+)
+```
+
+
+
+```{r h3b}
+rd <- feols(
+  as.formula(paste("roa_f1 ~ z_sum + z_dif +", ctrl, "| sic2 + fyear")),
+  data = pat_sample,
+  cluster = ~gvkey
+)
+
+sd_ <- feols(
+  as.formula(paste("sg_f1 ~ z_sum + z_dif +", ctrl, "| sic2 + fyear")),
+  data = pat_sample,
+  cluster = ~gvkey
+)
+
+h3b_tbl <- data.frame(
+  Outcome = c("ROA(t+1)", "Sales growth(t+1)"),
+  Difference = c(
+    round(2 * coef(rd)["z_dif"], 4),
+    round(2 * coef(sd_)["z_dif"], 4)
+  ),
+  p_value = c(
+    round(pvalue(rd)["z_dif"], 3),
+    round(pvalue(sd_)["z_dif"], 3)
+  ),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+names(h3b_tbl) <- c("Outcome", "Difference", "p-value")
+
+kable(
+  h3b_tbl,
+  caption = "H3b test - quality coefficient minus quantity coefficient",
+  digits = c(0, 4, 3),
+  align = c("l", "r", "r")
+)
+```
+
+
+## Figure 1. Quantity vs quality: regression effects
+
+```{r fig1, fig.height=3.8}
+get_coef <- function(m, outcome) {
+  ct <- as.data.frame(coeftable(m)); ct$term <- rownames(ct)
+  ct %>% filter(term %in% c("z_count", "z_q")) %>%
+    transmute(outcome = outcome,
+              term = ifelse(term == "z_count", "Patent quantity", "Patent quality"),
+              est = Estimate, se = `Std. Error`)
+}
+coefs <- bind_rows(get_coef(r3, "ROA (t+1)"), get_coef(s3, "Sales growth (t+1)"))
+
+fig1 <- ggplot(coefs, aes(est, term)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = est - 1.96 * se, xmax = est + 1.96 * se), size = 0.7) +
+  facet_wrap(~outcome, scales = "free_x") +
+  scale_x_continuous(breaks = scales::pretty_breaks(n = 4)) +
+  labs(
+    title = "Figure 4 Effect of a 1-SD increase (95% confidence interval)",
+    x = "Coefficient",
+    y = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    panel.spacing.x = unit(1.2, "lines"),
+    axis.text.x = element_text(size = 9)
+  )
+
+fig1
+ggsave("output/fig1_coefficients.png", fig1, width = 8.5, height = 3.8, dpi = 300)
+```
+
+
+
+## 4.1 Overall Descriptive Statistics & Correlations
+
+```{r desc-stats, echo=FALSE, message=FALSE, warning=FALSE}
+make_summary_table <- function(df, vars, labels = NULL) {
+  vars_present <- vars[vars %in% names(df)]
+  out <- data.frame(
+    Variable = if (!is.null(labels)) labels[vars_present] else vars_present,
+    N        = sapply(vars_present, function(v) sum(!is.na(df[[v]]))),
+    Min.     = sapply(vars_present, function(v) min(df[[v]], na.rm = TRUE)),
+    `1st Qu.`= sapply(vars_present, function(v) as.numeric(quantile(df[[v]], 0.25, na.rm = TRUE))),
+    Median   = sapply(vars_present, function(v) median(df[[v]], na.rm = TRUE)),
+    Mean     = sapply(vars_present, function(v) mean(df[[v]], na.rm = TRUE)),
+    `3rd Qu.`= sapply(vars_present, function(v) as.numeric(quantile(df[[v]], 0.75, na.rm = TRUE))),
+    Max.     = sapply(vars_present, function(v) max(df[[v]], na.rm = TRUE)),
+    check.names = FALSE,
+    row.names = NULL
+  )
+  out
+}
+
+
+vars_41_monthly <- c(
+  "ret_next", "pat_flow_0", "pat_stock_0", "cite_3y_0", "cite_fwd_0",
+  "log_pat_flow", "log_pat_stock", "log_cite_3y", "log_cite_fwd",
+  "log_me", "rd_int_w"
+)
+
+labels_monthly <- c(
+  ret_next      = "Next-Month Return",
+  pat_flow_0    = "Patent Flow",
+  pat_stock_0   = "Patent Stock",
+  cite_3y_0     = "3-Year Citations",
+  cite_fwd_0    = "Forward Citations",
+  log_pat_flow  = "Log(1 + Patent Flow)",
+  log_pat_stock = "Log(1 + Patent Stock)",
+  log_cite_3y   = "Log(1 + 3-Yr Citations)",
+  log_cite_fwd  = "Log(1 + Fwd Citations)",
+  log_me        = "Log(Market Equity)",
+  rd_int_w      = "R&D Intensity"
+)
+
+sum_41_monthly <- make_summary_table(h1, vars_41_monthly, labels_monthly)
+
+kable(
+  sum_41_monthly,
+  digits = 3,
+  format.args = list(big.mark = ","),
+  caption = "Overall Summary Statistics — Monthly Sample (2011–2019)"
+)
+
+```
+
+
+```{r}
+
+corr_41_monthly <- c(
+  "ret_next", "log_pat_flow", "log_pat_stock",
+  "log_cite_3y", "log_cite_fwd", "log_me", "rd_int_w"
+)
+
+cor_m <- round(cor(h1[, corr_41_monthly], use = "complete.obs"), 3)
+colnames(cor_m) <- rownames(cor_m) <- c(
+  "Ret(t+1)", "LogFlow", "LogStock", "LogCite3y", "LogCiteFwd", "LogME", "R&D Int."
+)
+
+kable(
+  cor_m,
+  digits = 3,
+  caption = "Pairwise Correlations — Monthly Sample"
+)
+
+
+
+```
+
+
+```{r}
+
+vars_41_annual <- c(
+  "roa_f1", "sg_f1", "roa", "n_pat", "cite_pp", "rel_cite",
+  "log_at", "rd_intensity", "lev", "mb"
+)
+
+labels_annual <- c(
+  roa_f1       = "ROA (t+1)",
+  sg_f1        = "Sales Growth (t+1)",
+  roa          = "ROA (t)",
+  n_pat        = "Patent Count",
+  cite_pp      = "Citations per Patent",
+  rel_cite     = "Relative Citations",
+  log_at       = "Log(Total Assets)",
+  rd_intensity = "R&D Intensity",
+  lev          = "Leverage",
+  mb           = "Market-to-Book"
+)
+
+sum_41_annual <- make_summary_table(pat_sample, vars_41_annual, labels_annual)
+
+kable(
+  sum_41_annual,
+  digits = 3,
+  format.args = list(big.mark = ","),
+  caption = "Overall Summary Statistics — Annual Patenting Sample (2011–2019)"
+)
+```
+
+```{r}
+#1D
+corr_41_annual <- c(
+  "roa_f1", "sg_f1", "roa", "n_pat", "cite_pp", "rel_cite",
+  "log_at", "rd_intensity", "lev", "mb"
+)
+
+cor_a <- round(cor(pat_sample[, corr_41_annual], use = "complete.obs"), 3)
+colnames(cor_a) <- rownames(cor_a) <- c(
+  "ROA(t+1)", "SG(t+1)", "ROA", "PatCount", "Cite/Pat",
+  "RelCite", "LogAT", "R&D Int.", "Lev", "M/B"
+)
+
+kable(
+  cor_a,
+  digits = 3,
+  caption = "Pairwise Correlations — Annual Patenting Sample"
+)
+
+```
